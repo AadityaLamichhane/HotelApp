@@ -2,6 +2,9 @@ import env from "@/config/env";
 import type { OcrItem } from "./ocr";
 
 const DEFAULT_CATEGORY = "Uncategorized";
+const DEFAULT_JEV_TIMEOUT_MS = 10000;
+const DEFAULT_JEV_BATCH_SIZE = 8;
+const DEFAULT_JEV_CONCURRENCY = 4;
 
 // Canonical taxonomy so headings like "From Our Kitchen" / "MOMO ITEMS"
 // collapse into one clean group in the UI.
@@ -20,6 +23,17 @@ export const CANONICAL_CATEGORIES: Record<string, string> = {
   Uncategorized: "Does not fit any of the other categories",
 };
 
+const normalizeCategoryKey = (key: string): string =>
+  key.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+
+const CATEGORY_CRITERIA: Record<string, string> = Object.fromEntries(
+  Object.entries(CANONICAL_CATEGORIES).map(([k, v]) => [normalizeCategoryKey(k), v]),
+);
+
+const CATEGORY_KEY_TO_DISPLAY: Record<string, string> = Object.fromEntries(
+  Object.keys(CANONICAL_CATEGORIES).map((k) => [normalizeCategoryKey(k), k]),
+);
+
 type JevChoiceAnswer = {
   type: "choice";
   choice: string;
@@ -29,10 +43,15 @@ type JevChoiceAnswer = {
 type JevNoulAnswer = { type: "noul"; noul: number };
 type JevResponse = {
   model: string;
-  answers: {
+  answers?: {
     category?: JevChoiceAnswer;
     isVeg?: JevNoulAnswer;
   };
+  usage?: { input_tokens: number; output_tokens: number };
+};
+type JevBatchResponse = {
+  model: string;
+  answers?: Record<string, JevChoiceAnswer | JevNoulAnswer | undefined>;
   usage?: { input_tokens: number; output_tokens: number };
 };
 
@@ -41,12 +60,60 @@ const getApiKey = (): string =>
   process.env.TYPESAFE_API_KEY ??
   "";
 
+const getModel = (): string =>
+  (env as Record<string, string>).JEV_MODEL ?? process.env.JEV_MODEL ?? "jev-latest";
+
+const getPositiveIntConfig = (key: string, fallback: number): number => {
+  const raw = (env as Record<string, unknown>)[key] ?? process.env[key];
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const getJevTimeoutMs = (): number =>
+  getPositiveIntConfig("JEV_TIMEOUT_MS", DEFAULT_JEV_TIMEOUT_MS);
+
+const getJevBatchSize = (): number =>
+  getPositiveIntConfig("JEV_BATCH_SIZE", DEFAULT_JEV_BATCH_SIZE);
+
+const getJevConcurrency = (): number =>
+  getPositiveIntConfig("JEV_CONCURRENCY", DEFAULT_JEV_CONCURRENCY);
+
+const applyJevClassification = (
+  item: OcrItem,
+  cat?: JevChoiceAnswer,
+  veg?: JevNoulAnswer,
+): OcrItem => {
+  let category = item.category;
+  const hasValidCat =
+    cat !== undefined &&
+    cat !== null &&
+    typeof cat.choice === "string" &&
+    typeof cat.confidence === "number";
+
+  if (hasValidCat && cat.confidence >= 0.5) {
+    const display = CATEGORY_KEY_TO_DISPLAY[cat.choice] ?? null;
+    // Only override Uncategorized / low-quality headings; keep the
+    // restaurant's own headings when Jev agrees or is unsure.
+    if (display && display !== "Uncategorized") category = display;
+    else if (item.category === DEFAULT_CATEGORY && display) category = display;
+  }
+
+  const hasValidVeg = veg !== undefined && veg !== null && typeof veg.noul === "number";
+  const isVeg = hasValidVeg ? veg.noul >= 0.5 : item.isVeg;
+
+  return {
+    ...item,
+    category,
+    isVeg,
+    confidence: hasValidCat ? cat.confidence : item.confidence,
+  };
+};
+
 export const classifyItemWithJev = async (item: OcrItem): Promise<OcrItem> => {
   const apiKey = getApiKey();
   if (!apiKey) return item;
 
-  const model =
-    (env as Record<string, string>).JEV_MODEL ?? process.env.JEV_MODEL ?? "jev-latest";
+  const model = getModel();
 
   const res = await fetch("https://api.typesafe.ai/v1/systemone", {
     method: "POST",
@@ -54,6 +121,7 @@ export const classifyItemWithJev = async (item: OcrItem): Promise<OcrItem> => {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
+    signal: AbortSignal.timeout(getJevTimeoutMs()),
     body: JSON.stringify({
       model,
       state: {
@@ -66,12 +134,7 @@ export const classifyItemWithJev = async (item: OcrItem): Promise<OcrItem> => {
           type: "choice",
           instructions:
             "Which menu category does this dish belong to? Choose the best fit from the criteria. If unsure, choose Uncategorized.",
-          criteria: Object.fromEntries(
-            Object.entries(CANONICAL_CATEGORIES).map(([k, v]) => [
-              k.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
-              v,
-            ]),
-          ),
+          criteria: CATEGORY_CRITERIA,
         },
         isVeg: {
           type: "noul",
@@ -87,47 +150,97 @@ export const classifyItemWithJev = async (item: OcrItem): Promise<OcrItem> => {
   }
 
   const json = (await res.json()) as JevResponse;
-  const cat = json.answers?.category;
-  const veg = json.answers?.isVeg;
+  return applyJevClassification(item, json?.answers?.category, json?.answers?.isVeg);
+};
 
-  let category = item.category;
-  if (cat?.choice && cat.confidence >= 0.5) {
-    const key = cat.choice;
-    const display =
-      Object.keys(CANONICAL_CATEGORIES).find(
-        (k) => k.toLowerCase().replace(/[^a-z0-9]+/g, "_") === key,
-      ) ?? null;
-    // Only override Uncategorized / low-quality headings; keep the
-    // restaurant's own headings when Jev agrees or is unsure.
-    if (display && display !== "Uncategorized") category = display;
-    else if (item.category === DEFAULT_CATEGORY && display) category = display;
+const classifyBatchWithJev = async (batch: OcrItem[], apiKey: string): Promise<OcrItem[]> => {
+  const model = getModel();
+  const questions: Record<
+    string,
+    | { type: "choice"; instructions: string; criteria: Record<string, string> }
+    | { type: "noul"; instructions: string }
+  > = {};
+
+  for (let i = 0; i < batch.length; i++) {
+    const item = batch[i]!;
+    questions[`category_${i}`] = {
+      type: "choice",
+      instructions: `Which menu category does item ${i} ("${item.name}") belong to? Choose the best fit from the criteria. If unsure, choose Uncategorized.`,
+      criteria: CATEGORY_CRITERIA,
+    };
+    questions[`isVeg_${i}`] = {
+      type: "noul",
+      instructions: `Is item ${i} ("${item.name}") vegetarian (contains no meat, fish, egg, or chicken)?`,
+    };
   }
 
-  const isVeg = veg ? veg.noul >= 0.5 : null;
+  const res = await fetch("https://api.typesafe.ai/v1/systemone", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    signal: AbortSignal.timeout(getJevTimeoutMs()),
+    body: JSON.stringify({
+      model,
+      state: {
+        items: batch.map((item, index) => ({
+          index,
+          name: item.name,
+          description: item.description ?? "",
+          parsedCategory: item.category,
+        })),
+      },
+      questions,
+    }),
+  });
 
-  return {
-    ...item,
-    category,
-    isVeg,
-    confidence: cat?.confidence ?? item.confidence,
-  };
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Jev batch failed (${res.status}): ${body.slice(0, 300)}`);
+  }
+
+  const json = (await res.json()) as JevBatchResponse | null;
+  const answers = json && typeof json === "object" && json.answers && typeof json.answers === "object"
+    ? json.answers
+    : null;
+  if (!answers) return batch;
+
+  return batch.map((item, i) => {
+    const cat = answers[`category_${i}`] as JevChoiceAnswer | undefined;
+    const veg = answers[`isVeg_${i}`] as JevNoulAnswer | undefined;
+    return applyJevClassification(item, cat, veg);
+  });
 };
 
 export const classifyItemsWithJev = async (items: OcrItem[]): Promise<OcrItem[]> => {
-  if (!getApiKey() || items.length === 0) return items;
+  const apiKey = getApiKey();
+  if (!apiKey || items.length === 0) return items;
+
+  const batchSize = getJevBatchSize();
+  const concurrency = getJevConcurrency();
+  const batches: Array<{ startIndex: number; items: OcrItem[] }> = [];
+  for (let startIndex = 0; startIndex < items.length; startIndex += batchSize) {
+    batches.push({ startIndex, items: items.slice(startIndex, startIndex + batchSize) });
+  }
+
   const out: OcrItem[] = new Array(items.length);
-  const limit = 5;
-  let idx = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (idx < items.length) {
-      const i = idx++;
+  let batchIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
+    while (batchIdx < batches.length) {
+      const current = batches[batchIdx++]!;
       try {
-        out[i] = await classifyItemWithJev(items[i]!);
+        const classified = await classifyBatchWithJev(current.items, apiKey);
+        for (let i = 0; i < current.items.length; i++) {
+          out[current.startIndex + i] = classified[i] ?? current.items[i]!;
+        }
       } catch (e) {
-        // Fail open: keep the parser result. Jev is an enhancement,
-        // not a hard dependency of the OCR route.
-        console.warn("[jev] classify failed for", items[i]?.name, e);
-        out[i] = items[i]!;
+        // Fail open: keep the parser result for this batch. Jev is an
+        // enhancement, not a hard dependency of the OCR route.
+        console.warn("[jev] batch classify failed", e);
+        for (let i = 0; i < current.items.length; i++) {
+          out[current.startIndex + i] = current.items[i]!;
+        }
       }
     }
   });
@@ -152,8 +265,7 @@ export const checkMenuImage = async (imageBase64: string): Promise<MenuGate> => 
   if (!apiKey) return { isMenu: true, hasPrices: true, box: null, menuScore: null, skipped: true };
 
   const clean = imageBase64.includes(",") ? imageBase64.split(",").pop()! : imageBase64;
-  const model =
-    (env as Record<string, string>).JEV_MODEL ?? process.env.JEV_MODEL ?? "jev-latest";
+  const model = getModel();
 
   try {
     const res = await fetch("https://api.typesafe.ai/v1/systemone", {
@@ -163,6 +275,7 @@ export const checkMenuImage = async (imageBase64: string): Promise<MenuGate> => 
         Authorization: `Bearer ${apiKey}`,
         "TypeSafe-Danger-Zone-Images": "true",
       },
+      signal: AbortSignal.timeout(getJevTimeoutMs()),
       body: JSON.stringify({
         model,
         state: "Check if this is a menu photograph.",

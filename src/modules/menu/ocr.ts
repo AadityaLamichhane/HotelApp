@@ -1,5 +1,5 @@
 import env from "@/config/env";
-import { throwErrorOnValidation, throwServiceUnavailableError } from "@/utils/error";
+import { AppError, throwErrorOnValidation, throwServiceUnavailableError } from "@/utils/error";
 import { checkMenuImage, classifyItemsWithJev, type MenuGate } from "./jev";
 
 export interface OcrItem {
@@ -313,31 +313,66 @@ const decodeImage = (imageBase64: string): Buffer => {
   return buffer;
 };
 
-const runGoogleVision = async (buffer: Buffer): Promise<{ text: string; confidence: number | null }> => {
+const DEFAULT_VISION_TIMEOUT_MS = 15000;
+
+const getVisionTimeoutMs = (): number => {
+  const raw =
+    (env as Record<string, unknown>).GOOGLE_VISION_TIMEOUT_MS ??
+    process.env.GOOGLE_VISION_TIMEOUT_MS;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_VISION_TIMEOUT_MS;
+};
+
+const runGoogleVision = async (
+  buffer: Buffer,
+  abortSignal?: AbortSignal,
+): Promise<{ text: string; confidence: number | null }> => {
   const apiKey = (env as Record<string, string>).GOOGLE_VISION_API_KEY as string | undefined;
   if (!apiKey) throw throwServiceUnavailableError("Google Vision is not configured");
-  const res = await fetch(
-    `https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        requests: [
-          {
-            image: { content: buffer.toString("base64") },
-            // "ne" = Nepali (Devanagari) + "en" for mixed menus.
-            // DOCUMENT_TEXT_DETECTION auto-detects all languages.
-            features: [{ type: "DOCUMENT_TEXT_DETECTION", maxResults: 1 }],
-            imageContext: { languageHints: ["ne", "en", "hi"] },
-          },
-        ],
-      }),
-    },
-  );
-  const json = (await res.json()) as {
-    responses?: Array<{ textAnnotations?: Array<{ description: string }> ; error?: unknown }>;
+
+  const timeoutSignal = AbortSignal.timeout(getVisionTimeoutMs());
+  const signal = abortSignal ? AbortSignal.any([timeoutSignal, abortSignal]) : timeoutSignal;
+
+  let res: Response;
+  let json: {
+    responses?: Array<{ textAnnotations?: Array<{ description: string }>; error?: unknown }>;
     error?: { message?: string };
   };
+  try {
+    res = await fetch(
+      `https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal,
+        body: JSON.stringify({
+          requests: [
+            {
+              image: { content: buffer.toString("base64") },
+              // "ne" = Nepali (Devanagari) + "en" for mixed menus.
+              // DOCUMENT_TEXT_DETECTION auto-detects all languages.
+              features: [{ type: "DOCUMENT_TEXT_DETECTION", maxResults: 1 }],
+              imageContext: { languageHints: ["ne", "en", "hi"] },
+            },
+          ],
+        }),
+      },
+    );
+    json = (await res.json()) as {
+      responses?: Array<{ textAnnotations?: Array<{ description: string }>; error?: unknown }>;
+      error?: { message?: string };
+    };
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    if (abortSignal?.aborted) {
+      throw throwServiceUnavailableError("Google Vision request cancelled");
+    }
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw throwServiceUnavailableError("Google Vision request timed out");
+    }
+    throw throwServiceUnavailableError("Google Vision request failed");
+  }
+
   if (!res.ok || json.error) {
     throw throwServiceUnavailableError(`Google Vision failed: ${json.error?.message ?? res.statusText}`);
   }
@@ -359,20 +394,25 @@ const runTesseract = async (buffer: Buffer, language: string): Promise<{ text: s
 export const runOcr = async (imageBase64: string, language = "eng+nep"): Promise<OcrResult> => {
   const buffer = decodeImage(imageBase64);
   const apiKey = (env as Record<string, string>).GOOGLE_VISION_API_KEY as string | undefined;
-  let engine: OcrResult["engine"];
-  let raw: { text: string; confidence: number | null };
-  if (apiKey) {
-    engine = "google-vision";
-    raw = await runGoogleVision(buffer);
-  } else {
-    engine = "tesseract";
-    raw = await runTesseract(buffer, language);
-  }
-  // Entry gate: Jev Noul gate + box. Never blocks on failure (fail open).
-  const gate = await checkMenuImage(imageBase64);
+  const engine: OcrResult["engine"] = apiKey ? "google-vision" : "tesseract";
+  const visionController = apiKey ? new AbortController() : null;
+
+  // Run entry gate and OCR extraction concurrently; abort in-flight Vision
+  // immediately if the gate rejects a non-menu photo.
+  const gatePromise = checkMenuImage(imageBase64);
+  const ocrPromise = apiKey
+    ? runGoogleVision(buffer, visionController!.signal)
+    : runTesseract(buffer, language);
+  // Prevent unhandled rejection if gate rejects or fails before ocrPromise is awaited.
+  ocrPromise.catch(() => {});
+
+  const gate = await gatePromise;
   if (gate.isMenu === false) {
+    visionController?.abort();
     throw throwErrorOnValidation("This doesn't look like a menu photo");
   }
+
+  const raw = await ocrPromise;
   const parsed = parseMenuText(raw.text);
   const items = await classifyItemsWithJev(parsed);
   return { text: raw.text, confidence: raw.confidence, engine, items, gate };
