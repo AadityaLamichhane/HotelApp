@@ -26,10 +26,21 @@ type PublicUser = {
   updatedAt: Date;
 };
 
+type AuthUser = PublicUser & {
+  passwordHash: string | null;
+  emailVerified: boolean;
+  tokenVersion: number;
+};
+
+type DbExecutor = Pick<typeof db, "select" | "insert" | "update">;
+
 const normalizeEmail = (email: string): string => email.trim().toLowerCase();
 
-const tokenFor = (user: { id: number; email: string }) =>
-  Token.sign({ id: user.id, email: user.email, role: "user" }, "7d");
+const tokenFor = (user: { id: number; email: string; tokenVersion: number }) =>
+  Token.sign(
+    { id: user.id, email: user.email, role: "user", tokenVersion: user.tokenVersion },
+    "7d",
+  );
 
 /**
  * Staged-auth lookup. `hasPassword` is false for Google-only accounts, so the
@@ -69,7 +80,7 @@ const signup = async (input: { email: string; password: string }) => {
   const passwordHash = await hashPassword(input.password);
   const created =
     (
-      await db.insert(schema.usersSchema).values({ email, passwordHash }).returning(publicUserSelect)
+      await db.insert(schema.usersSchema).values({ email, passwordHash }).returning(userAuthSelect)
     )[0] ?? throwErrorOnValidation("Failed to create user");
   const token = await tokenFor(created);
   return { user: Resource.toUserJson(created), token };
@@ -133,23 +144,27 @@ const list = async (query: PaginationQuery) => {
   return { items: Resource.userCollection(items), page, limit, total: count };
 };
 
-const refreshOAuthProfile = async (user: PublicUser, profile: VerifiedOAuthProfile) => {
+const refreshOAuthProfile = async (
+  user: AuthUser,
+  profile: VerifiedOAuthProfile,
+  executor: DbExecutor = db,
+): Promise<AuthUser> => {
   const patch: Partial<Pick<PublicUser, "name" | "avatarUrl" | "updatedAt">> = {};
   if (profile.name && profile.name !== user.name) patch.name = profile.name;
   if (profile.avatarUrl && profile.avatarUrl !== user.avatarUrl) patch.avatarUrl = profile.avatarUrl;
   if (Object.keys(patch).length === 0) return user;
 
   patch.updatedAt = new Date();
-  const [updated] = await db
+  const [updated] = await executor
     .update(schema.usersSchema)
     .set(patch)
     .where(eq(schema.usersSchema.id, user.id))
-    .returning(publicUserSelect);
+    .returning(userAuthSelect);
   return updated ?? user;
 };
 
-const findByOAuthLink = async (profile: VerifiedOAuthProfile) => {
-  const [link] = await db
+const findByOAuthLink = async (profile: VerifiedOAuthProfile, executor: DbExecutor = db) => {
+  const [link] = await executor
     .select()
     .from(schema.oauthAccountsSchema)
     .where(
@@ -166,7 +181,7 @@ const findOrCreateOAuthUser = async (profile: VerifiedOAuthProfile) => {
   const existingLink = await findByOAuthLink(profile);
   if (existingLink) {
     const [linkedUser] = await db
-      .select(publicUserSelect)
+      .select(userAuthSelect)
       .from(schema.usersSchema)
       .where(eq(schema.usersSchema.id, existingLink.userId))
       .limit(1);
@@ -180,99 +195,134 @@ const findOrCreateOAuthUser = async (profile: VerifiedOAuthProfile) => {
     return { user: Resource.toUserJson(user), token: await tokenFor(user), isNewUser: false };
   }
 
-  let isNewUser = false;
-  let user: PublicUser | undefined;
+  const { user, isNewUser } = await db.transaction(async (tx) => {
+    let isNew = false;
+    let currentUser: AuthUser | undefined;
 
-  // Link by email only when the provider verified it. This is what lets a
-  // password user press "Continue with Google" without a duplicate account.
-  if (profile.email && profile.emailVerified) {
-    const email = normalizeEmail(profile.email);
-    [user] = await db
-      .select(publicUserSelect)
-      .from(schema.usersSchema)
-      .where(eq(schema.usersSchema.email, email))
-      .limit(1);
-
-    if (user) {
-      const [otherProviderLink] = await db
-        .select()
-        .from(schema.oauthAccountsSchema)
-        .where(
-          and(
-            eq(schema.oauthAccountsSchema.userId, user.id),
-            eq(schema.oauthAccountsSchema.provider, profile.provider),
-          ),
-        )
-        .limit(1);
-      if (
-        otherProviderLink &&
-        otherProviderLink.providerAccountId !== profile.providerAccountId
-      ) {
-        throw throwUnauthorizedError(
-          "This account is already linked to a different Google account",
-          ERROR_CODES.AUTH_GOOGLE_LINKED_TO_OTHER,
-        );
-      }
-
-      // First Google login for a password account: adopt Google's profile.
-      user = await refreshOAuthProfile(user, profile);
-    }
-  }
-
-  if (!user) {
-    if (!profile.email) {
-      throw throwUnauthorizedError(
-        "Google account has no email",
-        ERROR_CODES.AUTH_GOOGLE_EMAIL_MISSING,
-      );
-    }
-    const email = normalizeEmail(profile.email);
-    const created = (
-      await db
-        .insert(schema.usersSchema)
-        .values({
-          email,
-          passwordHash: null,
-          name: profile.name ?? null,
-          avatarUrl: profile.avatarUrl ?? null,
-        })
-        .returning(publicUserSelect)
-    )[0];
-    if (!created) throw throwErrorOnValidation("Failed to create user");
-    user = created;
-    isNewUser = true;
-  }
-
-  const inserted = await db
-    .insert(schema.oauthAccountsSchema)
-    .values({
-      userId: user.id,
-      provider: profile.provider,
-      providerAccountId: profile.providerAccountId,
-      email: profile.email ? normalizeEmail(profile.email) : null,
-    })
-    .onConflictDoNothing()
-    .returning({ userId: schema.oauthAccountsSchema.userId });
-
-  // Lost a concurrent first-login race: the winning request's link is truth.
-  if (inserted.length === 0) {
-    const winner = await findByOAuthLink(profile);
-    if (winner && winner.userId !== user.id) {
-      const [winnerUser] = await db
-        .select(publicUserSelect)
+    // Link by email only when the provider verified it. This is what lets a
+    // password user press "Continue with Google" without a duplicate account.
+    if (profile.email && profile.emailVerified) {
+      const email = normalizeEmail(profile.email);
+      [currentUser] = await tx
+        .select(userAuthSelect)
         .from(schema.usersSchema)
-        .where(eq(schema.usersSchema.id, winner.userId))
+        .where(eq(schema.usersSchema.email, email))
         .limit(1);
-      if (!winnerUser) {
+
+      if (currentUser) {
+        const [otherProviderLink] = await tx
+          .select()
+          .from(schema.oauthAccountsSchema)
+          .where(
+            and(
+              eq(schema.oauthAccountsSchema.userId, currentUser.id),
+              eq(schema.oauthAccountsSchema.provider, profile.provider),
+            ),
+          )
+          .limit(1);
+        if (
+          otherProviderLink &&
+          otherProviderLink.providerAccountId !== profile.providerAccountId
+        ) {
+          throw throwUnauthorizedError(
+            "This account is already linked to a different Google account",
+            ERROR_CODES.AUTH_GOOGLE_LINKED_TO_OTHER,
+          );
+        }
+
+        if (!currentUser.emailVerified) {
+          // Unverified password account claimed by verified Google identity:
+          // clear passwordHash and rotate tokenVersion so pre-registered
+          // credentials and pre-existing signup JWTs are immediately invalidated.
+          const patch: {
+            passwordHash: null;
+            emailVerified: boolean;
+            tokenVersion: ReturnType<typeof sql<number>>;
+            name?: string;
+            avatarUrl?: string;
+            updatedAt: Date;
+          } = {
+            passwordHash: null,
+            emailVerified: true,
+            tokenVersion: sql<number>`${schema.usersSchema.tokenVersion} + 1`,
+            updatedAt: new Date(),
+          };
+          if (profile.name && profile.name !== currentUser.name) patch.name = profile.name;
+          if (profile.avatarUrl && profile.avatarUrl !== currentUser.avatarUrl) {
+            patch.avatarUrl = profile.avatarUrl;
+          }
+          const [updated] = await tx
+            .update(schema.usersSchema)
+            .set(patch)
+            .where(eq(schema.usersSchema.id, currentUser.id))
+            .returning(userAuthSelect);
+          if (updated) currentUser = updated;
+        } else {
+          // Verified password account: preserve passwordHash and tokenVersion,
+          // only adopting Google profile metadata if changed.
+          currentUser = await refreshOAuthProfile(currentUser, profile, tx);
+        }
+      }
+    }
+
+    if (!currentUser) {
+      if (!profile.email) {
         throw throwUnauthorizedError(
-          "Linked account no longer exists",
-          ERROR_CODES.AUTH_LINKED_USER_MISSING,
+          "Google account has no email",
+          ERROR_CODES.AUTH_GOOGLE_EMAIL_MISSING,
         );
       }
-      user = winnerUser;
-      isNewUser = false;
+      const email = normalizeEmail(profile.email);
+      const created = (
+        await tx
+          .insert(schema.usersSchema)
+          .values({
+            email,
+            passwordHash: null,
+            emailVerified: Boolean(profile.emailVerified),
+            name: profile.name ?? null,
+            avatarUrl: profile.avatarUrl ?? null,
+          })
+          .returning(userAuthSelect)
+      )[0];
+      if (!created) throw throwErrorOnValidation("Failed to create user");
+      currentUser = created;
+      isNew = true;
     }
-  }
+
+    const inserted = await tx
+      .insert(schema.oauthAccountsSchema)
+      .values({
+        userId: currentUser.id,
+        provider: profile.provider,
+        providerAccountId: profile.providerAccountId,
+        email: profile.email ? normalizeEmail(profile.email) : null,
+      })
+      .onConflictDoNothing()
+      .returning({ userId: schema.oauthAccountsSchema.userId });
+
+    // Lost a concurrent first-login race: the winning request's link is truth.
+    if (inserted.length === 0) {
+      const winner = await findByOAuthLink(profile, tx);
+      if (winner && winner.userId !== currentUser.id) {
+        const [winnerUser] = await tx
+          .select(userAuthSelect)
+          .from(schema.usersSchema)
+          .where(eq(schema.usersSchema.id, winner.userId))
+          .limit(1);
+        if (!winnerUser) {
+          throw throwUnauthorizedError(
+            "Linked account no longer exists",
+            ERROR_CODES.AUTH_LINKED_USER_MISSING,
+          );
+        }
+        currentUser = winnerUser;
+        isNew = false;
+      }
+    }
+
+    return { user: currentUser, isNewUser: isNew };
+  });
 
   return { user: Resource.toUserJson(user), token: await tokenFor(user), isNewUser };
 };

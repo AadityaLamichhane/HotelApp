@@ -1,3 +1,6 @@
+import { eq } from "drizzle-orm";
+import db from "@/config/db";
+import { usersSchema } from "@/modules/users/schema";
 import Token from "@/utils/token";
 import { throwForbiddenError, throwUnauthorizedError } from "@/utils/error";
 import { ERROR_CODES } from "@/utils/errorCodes";
@@ -44,6 +47,23 @@ const checkAuthentication = async (request: any, allowTo: string[] = []) => {
 
   if (Array.isArray(allowTo) && allowTo.length && !allowTo.includes(decoded.role)) {
     throw throwForbiddenError("Role not allowed for this resource", ERROR_CODES.ROLE_FORBIDDEN);
+  }
+
+  if (decoded.role !== "admin") {
+    const userId = Number(decoded.id);
+    if (!Number.isInteger(userId) || userId <= 0 || typeof decoded.tokenVersion !== "number") {
+      throw throwUnauthorizedError("Invalid or expired token", ERROR_CODES.TOKEN_INVALID);
+    }
+
+    const [user] = await db
+      .select({ tokenVersion: usersSchema.tokenVersion })
+      .from(usersSchema)
+      .where(eq(usersSchema.id, userId))
+      .limit(1);
+
+    if (!user || decoded.tokenVersion !== user.tokenVersion) {
+      throw throwUnauthorizedError("Invalid or expired token", ERROR_CODES.TOKEN_INVALID);
+    }
   }
 
   request.user = decoded;
