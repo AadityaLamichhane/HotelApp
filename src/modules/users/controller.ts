@@ -1,6 +1,10 @@
 import type { IAuthRequest } from "@/routes";
 import Service from "./service";
-import { throwErrorOnValidation, throwUnauthorizedError } from "@/utils/error";
+import {
+  throwErrorOnValidation,
+  throwForbiddenError,
+  throwUnauthorizedError,
+} from "@/utils/error";
 
 // Thin controllers: pull from req, delegate to Service.
 // createdBy-style ownership is NOT read from body anywhere —
@@ -15,16 +19,26 @@ const oauthGoogle = async (req: IAuthRequest) => Service.oauthGoogle(req.body.id
 
 const me = async (req: IAuthRequest) => {
   const userId = Number(req.user?.id);
-  if (!userId || isNaN(userId)) throwUnauthorizedError("Login required");
+  if (!userId || isNaN(userId)) throw throwUnauthorizedError("Login required");
   return Service.me(userId);
 };
 
-const list = async (req: IAuthRequest) => Service.list(req?.query);
+const list = async (req: IAuthRequest) => Service.list(req.user, req?.query);
 
 const show = async (req: IAuthRequest) => {
   const { id } = req.params ?? {};
-  if (!id || isNaN(Number(id))) throwErrorOnValidation("Invalid ID");
-  return Service.me(Number(id));
+  const targetId = Number(id);
+  if (!id || !Number.isInteger(targetId) || targetId <= 0) {
+    throw throwErrorOnValidation("Invalid ID");
+  }
+  const viewerId = Number(req.user?.id);
+  if (!req.user || !Number.isInteger(viewerId) || viewerId <= 0) {
+    throw throwUnauthorizedError("Login required");
+  }
+  if (req.user.role !== "admin" && viewerId !== targetId) {
+    throw throwForbiddenError("You can only access your own user profile");
+  }
+  return Service.show(req.user, targetId);
 };
 
 export default { signup, login, emailLookup, oauthGoogle, me, list, show };

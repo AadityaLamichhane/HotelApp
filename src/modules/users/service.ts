@@ -10,12 +10,37 @@ import type { VerifiedOAuthProfile } from "./oauthTypes";
 import {
   throwConflictError,
   throwErrorOnValidation,
+  throwForbiddenError,
   throwNotFoundError,
   throwUnauthorizedError,
 } from "@/utils/error";
 import { ERROR_CODES } from "@/utils/errorCodes";
 
 type PaginationQuery = { page?: number; limit?: number; search?: string };
+export type Viewer = { id?: number | string; role?: string } | undefined | null;
+
+const requireAuthenticatedViewer = (viewer: Viewer): { id: number; role?: string } => {
+  const viewerId = Number(viewer?.id);
+  if (!viewer || !Number.isInteger(viewerId) || viewerId <= 0) {
+    throw throwUnauthorizedError("Login required");
+  }
+  return { id: viewerId, role: viewer.role };
+};
+
+const requireAdmin = (viewer: Viewer) => {
+  const { role } = requireAuthenticatedViewer(viewer);
+  if (role !== "admin") {
+    throw throwForbiddenError("Admin access required");
+  }
+};
+
+const requireAdminOrSelf = (viewer: Viewer, targetUserId: number) => {
+  const { id: viewerId, role } = requireAuthenticatedViewer(viewer);
+  if (role === "admin") return;
+  if (viewerId !== Number(targetUserId)) {
+    throw throwForbiddenError("You can only access your own user profile");
+  }
+};
 
 type PublicUser = {
   id: number;
@@ -107,11 +132,20 @@ const me = async (userId: number) => {
     .from(schema.usersSchema)
     .where(eq(schema.usersSchema.id, userId))
     .limit(1);
-  if (!row) throwNotFoundError("User");
+  if (!row) throw throwNotFoundError("User");
   return Resource.toUserJson(row);
 };
 
-const list = async (query: PaginationQuery) => {
+// Single-user read: admins can inspect any user; regular users can only read themselves.
+const show = async (viewer: Viewer, userId: number) => {
+  requireAdminOrSelf(viewer, userId);
+  return me(userId);
+};
+
+// Admin-only user list. Route gate is `authCheckType: ["admin"]`; this check
+// provides defense-in-depth so a route misconfiguration cannot leak user data.
+const list = async (viewer: Viewer, query: PaginationQuery) => {
+  requireAdmin(viewer);
   const page = Number(query?.page) || 1;
   const limit = Math.min(Number(query?.limit) || 10, 100);
   const offset = (page - 1) * limit;
@@ -287,6 +321,7 @@ export default {
   login,
   emailLookup,
   me,
+  show,
   list,
   oauthGoogle,
   findOrCreateOAuthUser,

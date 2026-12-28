@@ -49,6 +49,7 @@ const routes = [
     path: "users",
     controller: Controller.list,
     authorization: true,
+    authCheckType: ["admin"],
     validation: validate(listUsersValidationSchema),
   },
   {
