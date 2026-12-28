@@ -14,4 +14,6 @@ export const publicUserSelect = {
 export const userAuthSelect = {
   ...publicUserSelect,
   passwordHash: schema.usersSchema.passwordHash,
+  emailVerified: schema.usersSchema.emailVerified,
+  tokenVersion: schema.usersSchema.tokenVersion,
 };

@@ -15,6 +15,13 @@
       "when": 1792900333602,
       "tag": "0001_careful_steve_rogers",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798444062706,
+      "tag": "0002_watery_boomerang",
+      "breakpoints": true
     }
   ]
 }
