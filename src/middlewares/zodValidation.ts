@@ -27,8 +27,10 @@ export const validate = (schema: ZodRequestSchema) => ({
     const result = await (schema as any).safeParseAsync({ body, query, params });
 
     if (!result.success) {
-      logger.debug(`Validation failed for ${path}: ${JSON.stringify(body)}`);
-      logger.debug(JSON.stringify(result.error.flatten()));
+      logger.debug(
+        { path, errors: result.error.flatten() },
+        `Validation failed for ${path}`,
+      );
       // Thrown deliberately: the centralized error handler owns the response
       // envelope and the 422 status.
       throwErrorOnValidation(result.error);
